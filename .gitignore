@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+games.db
+covers/
+.playwright-mcp/
