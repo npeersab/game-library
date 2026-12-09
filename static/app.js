@@ -350,7 +350,20 @@ $("#igdb-q").addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------- LLM suggestions
 
 let suggestCtrl = null;
+let suggestTimer = null;
+let suggestStartedAt = 0;
+let suggestPhase = "";
+let suggestRound = 0;
+let suggestMaxRounds = 0;
 const suggestModal = $("#suggest-modal");
+
+const SUGGEST_PHASES = {
+  exploring: "Searching IGDB",
+  picking: "Picking favorites",
+  repairing: "Fixing the reply format",
+  budget: "Search budget used — picking",
+  enriching: "Fetching covers & metadata",
+};
 
 function suggestStatus(msg, isError = false) {
   const el = $("#suggest-status");
@@ -359,29 +372,177 @@ function suggestStatus(msg, isError = false) {
   el.classList.toggle("hidden", !msg);
 }
 
+function stopSuggestTimer() {
+  if (suggestTimer) {
+    clearInterval(suggestTimer);
+    suggestTimer = null;
+  }
+}
+
+function renderSuggestPhase() {
+  const el = $("#suggest-phase");
+  el.textContent = "";
+  const label = document.createElement("span");
+  label.textContent = SUGGEST_PHASES[suggestPhase] || "Working…";
+  el.appendChild(label);
+  const meta = document.createElement("span");
+  meta.className = "elapsed";
+  const secs = Math.max(0, Math.round((Date.now() - suggestStartedAt) / 1000));
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  const rounds =
+    suggestMaxRounds > 0 ? ` · round ${suggestRound} of ${suggestMaxRounds}` : "";
+  meta.textContent = `${rounds} · ${clock}`;
+  el.appendChild(meta);
+}
+
+function suggestFeedLine() {
+  const feed = $("#suggest-feed");
+  const li = document.createElement("li");
+  feed.appendChild(li);
+  feed.scrollTop = feed.scrollHeight;
+  return li;
+}
+
+function suggestSearchParts(ev) {
+  const r = document.createElement("span");
+  r.className = "round";
+  r.textContent = `r${ev.round}`;
+  const q = document.createElement("span");
+  q.className = "q";
+  q.textContent = `"${ev.query || ""}"`;
+  return [r, q];
+}
+
+function handleSuggestEvent(ev, pending) {
+  if (ev.event === "start") {
+    suggestMaxRounds = ev.max_rounds || 0;
+    renderSuggestPhase();
+  } else if (ev.event === "phase") {
+    suggestPhase = ev.phase || "";
+    if (ev.round != null) suggestRound = ev.round;
+    renderSuggestPhase();
+  } else if (ev.event === "search") {
+    // The round counter only moves on search events during exploration —
+    // phase events don't carry a round until the run is nearly over.
+    suggestRound = ev.round;
+    renderSuggestPhase();
+    const li = suggestFeedLine();
+    li.className = "pending";
+    const dots = document.createElement("span");
+    dots.className = "dots";
+    li.append(...suggestSearchParts(ev), dots);
+    pending.set(ev.round + ":" + (ev.query || ""), li);
+  } else if (ev.event === "search_result") {
+    const key = ev.round + ":" + (ev.query || "");
+    const li = pending.get(key) || suggestFeedLine();
+    pending.delete(key);
+    li.classList.remove("pending");
+    li.textContent = "";
+    const res = document.createElement("span");
+    res.className = "res";
+    if (ev.error) {
+      res.textContent = "→ search failed";
+      res.classList.add("failed");
+    } else if (ev.count === 0) {
+      res.textContent = "→ no matches";
+    } else {
+      res.textContent =
+        `→ ${ev.count} match${ev.count === 1 ? "" : "es"}: ` +
+        (ev.top || []).join(", ");
+    }
+    li.append(...suggestSearchParts(ev), res);
+  }
+}
+
 async function runSuggestions() {
   suggestCtrl?.abort(); // stale runs can't overwrite newer results
   const ctrl = new AbortController();
   suggestCtrl = ctrl;
+  const pending = new Map(); // "round:query" -> feed line awaiting its result
+
   $("#suggest-list").textContent = "";
   $("#suggest-regen-btn").classList.add("hidden");
+  $("#suggest-feed").textContent = "";
+  $("#suggest-progress").classList.remove("hidden");
+  suggestPhase = "exploring";
+  suggestRound = 0;
+  suggestMaxRounds = 0;
+  suggestStartedAt = Date.now();
+  renderSuggestPhase();
+  stopSuggestTimer();
+  suggestTimer = setInterval(renderSuggestPhase, 1000);
   suggestStatus(
     "The AI agent is exploring IGDB and picking favorites — this can take 1–3 minutes…"
   );
+
+  const stopRun = () => {
+    stopSuggestTimer();
+    $("#suggest-progress").classList.add("hidden");
+  };
+
+  let res;
   try {
-    // The agent loop runs server-side; aborting only stops the wait/render,
-    // not the backend run.
-    const res = await fetch("/api/suggestions", { method: "POST", signal: ctrl.signal });
+    res = await fetch("/api/suggestions", { method: "POST", signal: ctrl.signal });
+  } catch (err) {
+    stopRun();
+    if (err.name === "AbortError") return;
+    suggestStatus("Could not get suggestions: " + err.message, true);
+    $("#suggest-regen-btn").classList.remove("hidden");
+    return;
+  }
+
+  if (!res.ok) {
+    stopRun();
     const data = await res.json().catch(() => ({}));
+    suggestStatus(errText(data.detail, "suggestions failed (" + res.status + ")"), true);
+    $("#suggest-regen-btn").classList.remove("hidden");
+    return;
+  }
+
+  // Read the SSE stream manually: EventSource is GET-only and its
+  // auto-reconnect would silently re-run the agent on a dropped connection.
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let sep;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const chunk = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        const line = chunk.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.event === "done") {
+          stopRun();
+          renderSuggestions(ev.suggestions, ev);
+        } else if (ev.event === "error") {
+          stopRun();
+          suggestStatus("Could not get suggestions: " + (ev.message || "unknown error"), true);
+          $("#suggest-regen-btn").classList.remove("hidden");
+        } else if (ev.event === "unconfigured") {
+          stopRun();
+          suggestStatus(ev.reason || "Suggestions aren't set up yet (see README).");
+        } else {
+          handleSuggestEvent(ev, pending);
+        }
+      }
+    }
+  } catch (err) {
+    stopRun();
     if (suggestCtrl !== ctrl) return; // a newer run replaced this one
-    if (!res.ok) throw new Error(errText(data.detail, "suggestions failed (" + res.status + ")"));
-    if (!data.configured) {
-      suggestStatus(data.reason || "Suggestions aren't set up yet (see README).");
+    if (err.name === "AbortError") {
+      // Only reachable when the user stopped a run in an open modal
+      // (closing the modal also aborts, but then it's closed).
+      if (suggestModal.open) {
+        suggestStatus("Stopped.");
+        $("#suggest-regen-btn").classList.remove("hidden");
+      }
       return;
     }
-    renderSuggestions(data.suggestions, data);
-  } catch (err) {
-    if (err.name === "AbortError") return;
     suggestStatus("Could not get suggestions: " + err.message, true);
     $("#suggest-regen-btn").classList.remove("hidden");
   }
@@ -472,6 +633,8 @@ $("#suggest-btn").addEventListener("click", () => {
   runSuggestions();
 });
 $("#suggest-regen-btn").addEventListener("click", runSuggestions);
+// Stop aborts the fetch, which cancels the server-side agent run for real.
+$("#suggest-stop-btn").addEventListener("click", () => suggestCtrl?.abort());
 $("#suggest-close-btn").addEventListener("click", () => {
   suggestCtrl?.abort();
   suggestModal.close();
@@ -484,7 +647,10 @@ suggestModal.addEventListener("click", (e) => {
 });
 // Escape and programmatic close also fire "close" — aborting there covers
 // every exit path (double aborts are harmless).
-suggestModal.addEventListener("close", () => suggestCtrl?.abort());
+suggestModal.addEventListener("close", () => {
+  stopSuggestTimer();
+  suggestCtrl?.abort();
+});
 
 // ---------------------------------------------------------------- delete + toast
 

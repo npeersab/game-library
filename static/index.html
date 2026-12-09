@@ -121,6 +121,13 @@
 <dialog id="suggest-modal" aria-labelledby="suggest-title">
   <div class="suggest-panel">
     <h2 id="suggest-title">✨ Game suggestions</h2>
+    <div id="suggest-progress" class="suggest-progress hidden">
+      <div class="suggest-progress-head">
+        <span id="suggest-phase" class="suggest-phase"></span>
+        <button type="button" id="suggest-stop-btn" class="ghost">■ Stop</button>
+      </div>
+      <ol id="suggest-feed" class="suggest-feed" role="log"></ol>
+    </div>
     <p id="suggest-status" class="hint hidden" aria-live="polite"></p>
     <div id="suggest-list" class="suggest-list" role="list"></div>
     <div class="modal-actions">

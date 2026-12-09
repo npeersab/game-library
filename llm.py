@@ -15,8 +15,15 @@ OpenAI-compatible API):
     so per-call budgets are generous (_MAX_TOKENS)
   - tool_calls and multi-round conversations work; the final answer is plain
     content expected to be strict JSON
+
+`stream_suggestions` is an async generator: it yields progress-event dicts
+(start / phase / search / search_result / done) as the agent works, so the
+API can stream them to the browser (SSE). Client disconnect cancels the
+generator mid-await, which truly stops the run — never catch
+asyncio.CancelledError around it (it's a BaseException on purpose).
 """
 
+import asyncio
 import json
 import os
 import re
@@ -86,18 +93,18 @@ def _headers() -> dict:
     return headers
 
 
-def _chat(messages: list, with_tools: bool = False) -> dict:
+async def _achat(messages: list, with_tools: bool = False) -> dict:
     """One chat-completions call; returns the assistant message dict."""
     payload = {"model": MODEL, "messages": messages, "max_tokens": _MAX_TOKENS}
     if with_tools:
         payload["tools"] = TOOLS
     try:
-        resp = httpx.post(
-            f"{BASE_URL}/chat/completions",
-            headers=_headers(),
-            json=payload,
-            timeout=_TIMEOUT,
-        )
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.post(
+                f"{BASE_URL}/chat/completions",
+                headers=_headers(),
+                json=payload,
+            )
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
         # Keep the configured URL out of the client-facing error (it could
         # embed credentials); the server console still records it.
@@ -165,16 +172,18 @@ def _extract_json(text):
     return None
 
 
-def _run_igdb_search(query: str, candidates: dict) -> str:
-    """Execute one igdb_search tool call. Records full candidates (incl.
-    igdb_id) for later enrichment; returns a compact JSON result for the model."""
+def _igdb_search_sync(query: str, candidates: dict) -> tuple[str, list[dict], str | None]:
+    """Execute one igdb_search tool call (runs in a worker thread). Records
+    full candidates (incl. igdb_id) for later enrichment; returns
+    (compact JSON result for the model, compact games for the event feed,
+    error message or None)."""
     safe = query.replace('"', "").replace("\\", "").strip()[:200]
     if not safe:
-        return json.dumps({"error": "empty query"})
+        return json.dumps({"error": "empty query"}), [], "empty query"
     try:
         games = igdb.search_games(safe, limit=8)
     except (igdb.IgdbError, igdb.NotConfigured) as exc:
-        return json.dumps({"error": str(exc)})
+        return json.dumps({"error": str(exc)}), [], str(exc)
     compact = []
     for g in games:
         candidates.setdefault(norm_title(g["title"] or ""), g)
@@ -185,7 +194,7 @@ def _run_igdb_search(query: str, candidates: dict) -> str:
             "platforms": (g["platform"] or "")[:120],
             "summary": (g["summary"] or "")[:280],
         })
-    return json.dumps(compact)
+    return json.dumps(compact), compact, None
 
 
 _SYSTEM_TEMPLATE = (
@@ -225,33 +234,46 @@ _NO_ID_ASK = (
 )
 
 
-def _parse_or_repair(messages: list, msg: dict) -> list[dict]:
+async def _parse_or_repair(messages: list, msg: dict) -> tuple[list[dict], list[dict]]:
     """Parse the model's latest message as suggestions; on failure, append it
-    plus one repair ask and retry (no tools). Raises LlmError if still bad."""
+    plus one repair ask and retry (no tools). Raises LlmError if still bad.
+    Returns (suggestions, progress events to emit before the retry)."""
     suggestions = _parse_suggestions(msg.get("content"))
     if suggestions is not None:
-        return suggestions
+        return suggestions, []
+    events = [{"event": "phase", "phase": "repairing"}]
     messages.append({"role": "assistant", "content": msg.get("content") or ""})
     messages.append({"role": "user", "content": _REPAIR_ASK})
-    retry = _chat(messages)
+    retry = await _achat(messages)
     suggestions = _parse_suggestions(retry.get("content"))
     if suggestions is None:
         raise LlmError("the LLM did not return valid suggestions")
-    return suggestions
+    return suggestions, events
 
 
-def _final_exchange(messages: list, ask: str) -> list[dict]:
-    """Push a user turn asking for the final answer, then parse/repair it."""
+async def _final_exchange(messages: list, ask: str) -> tuple[list[dict], list[dict]]:
+    """Push a user turn asking for the final answer, then parse/repair it.
+    Returns (suggestions, progress events to emit)."""
     messages.append({"role": "user", "content": ask})
-    return _parse_or_repair(messages, _chat(messages))
+    return await _parse_or_repair(messages, await _achat(messages))
 
 
-def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
-    """Run the agent loop. Returns (enriched suggestions, tool rounds used).
+def _done_event(suggestions: list[dict], rounds: int) -> dict:
+    return {"event": "done", "suggestions": suggestions, "rounds": rounds, "model": MODEL}
+
+
+async def stream_suggestions(library_text: str, count: int = 6):
+    """Run the agent loop, yielding progress-event dicts as it goes.
+
+    Events: start, phase, search, search_result, done (exactly one `done`,
+    then the generator returns). Raises LlmError when the server is
+    unreachable or never returns usable JSON; propagates
+    asyncio.CancelledError when the consumer goes away (client disconnect) —
+    that is the intended cancellation path, don't swallow it.
 
     Each suggestion: {"title", "reason", and IGDB metadata when matched}.
-    Raises LlmError when the server is unreachable or never returns usable JSON.
     """
+    yield {"event": "start", "model": MODEL, "count": count, "max_rounds": _MAX_ROUNDS}
     messages = [
         {
             "role": "system",
@@ -262,14 +284,22 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
     candidates: dict[str, dict] = {}
     deadline = time.time() + _TOTAL_BUDGET
     rounds = 0
+    yield {"event": "phase", "phase": "exploring"}
 
     while rounds < _MAX_ROUNDS and time.time() < deadline:
-        msg = _chat(messages, with_tools=True)
+        msg = await _achat(messages, with_tools=True)
         tool_calls = msg.get("tool_calls")
 
         if not tool_calls:
             # Final answer (no tool calls) — expect strict JSON.
-            return _enrich(_parse_or_repair(messages, msg)[:count], candidates), rounds
+            yield {"event": "phase", "phase": "picking", "round": rounds}
+            suggestions, events = await _parse_or_repair(messages, msg)
+            for e in events:
+                yield e
+            yield {"event": "phase", "phase": "enriching", "round": rounds}
+            suggestions = await _enrich(suggestions[:count], candidates)
+            yield _done_event(suggestions, rounds)
+            return
 
         # Only answer calls we can actually respond to: echoing more tool_calls
         # than we answer would orphan tool_call_ids, which strict
@@ -281,7 +311,13 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
         if not calls:
             # Model wants tools but none are answerable — steer straight to
             # the final answer instead of looping on the same misbehavior.
-            return _enrich(_final_exchange(messages, _NO_ID_ASK)[:count], candidates), rounds
+            suggestions, events = await _final_exchange(messages, _NO_ID_ASK)
+            for e in events:
+                yield e
+            yield {"event": "phase", "phase": "enriching", "round": rounds}
+            suggestions = await _enrich(suggestions[:count], candidates)
+            yield _done_event(suggestions, rounds)
+            return
 
         rounds += 1
         # Echo the assistant turn (tool_calls only — never reasoning_content).
@@ -301,8 +337,20 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
                     args = {}
                 if not isinstance(args, dict):
                     args = {}  # valid JSON but not an object (e.g. "null", "[]")
-                result = _run_igdb_search(str(args.get("query", "")), candidates)
-                time.sleep(0.3)  # IGDB rate-limit courtesy (4 req/s)
+                query = str(args.get("query", ""))
+                yield {"event": "search", "round": rounds, "query": query}
+                result, compact, err = await asyncio.to_thread(
+                    _igdb_search_sync, query, candidates
+                )
+                yield {
+                    "event": "search_result",
+                    "round": rounds,
+                    "query": query,
+                    "count": len(compact),
+                    "top": [g["title"] for g in compact[:3]],
+                    **({"error": err} if err else {}),
+                }
+                await asyncio.sleep(0.3)  # IGDB rate-limit courtesy (4 req/s)
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc["id"],
@@ -310,7 +358,13 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
             })
 
     # Round cap or time budget hit — force a final answer without tools.
-    return _enrich(_final_exchange(messages, _BUDGET_ASK)[:count], candidates), rounds
+    yield {"event": "phase", "phase": "budget", "round": rounds}
+    suggestions, events = await _final_exchange(messages, _BUDGET_ASK)
+    for e in events:
+        yield e
+    yield {"event": "phase", "phase": "enriching", "round": rounds}
+    suggestions = await _enrich(suggestions[:count], candidates)
+    yield _done_event(suggestions, rounds)
 
 
 def _parse_suggestions(content):
@@ -337,15 +391,15 @@ def _parse_suggestions(content):
     return out or None
 
 
-def _enrich(suggestions: list[dict], candidates: dict) -> list[dict]:
+async def _enrich(suggestions: list[dict], candidates: dict) -> list[dict]:
     """Attach IGDB metadata (cover, year, genre, ids) to each suggestion —
     first from what the agent searched, else a best-effort direct lookup."""
     for s in suggestions:
         meta = candidates.get(norm_title(s["title"]))
         if meta is None and igdb.is_configured():
-            time.sleep(0.3)  # IGDB rate-limit courtesy, same as the agent loop
+            await asyncio.sleep(0.3)  # IGDB rate-limit courtesy, same as the agent loop
             try:
-                found = igdb.search_games(s["title"], limit=1)
+                found = await asyncio.to_thread(igdb.search_games, s["title"], 1)
                 meta = found[0] if found else None
             except (igdb.IgdbError, igdb.NotConfigured):
                 meta = None

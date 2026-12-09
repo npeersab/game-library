@@ -4,6 +4,7 @@ Run with:  uvicorn main:app --reload
 Then open: http://localhost:8000
 """
 
+import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Literal, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -189,33 +190,55 @@ def _library_digest(games: list[dict]) -> str:
     return "\n".join(lines)
 
 
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",  # don't let a reverse proxy batch the events
+    "Connection": "keep-alive",
+}
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event)}\n\n"
+
+
 @app.post("/api/suggestions")
-def api_suggestions(count: int = Query(6, ge=1, le=12)):
-    """Agentic LLM suggestions: the model explores IGDB with a search tool,
-    then picks games to play next. Slow by design (minutes) — the frontend
-    shows a loading state. Degrades to 502 when the LLM is unreachable or
-    returns unusable output."""
+async def api_suggestions(count: int = Query(6, ge=1, le=12)):
+    """Agentic LLM suggestions, streamed as Server-Sent Events so the
+    frontend can show live progress (see AGENTS.md for the event contract).
+
+    Slow by design (minutes). The agent loop is cancelled for real when the
+    client disconnects — closing the Suggest modal or pressing Stop kills the
+    run. Errors surface as an `error` event (only LlmError; cancellation
+    propagates untouched)."""
     if not igdb.is_configured():
-        return {
-            "configured": False,
-            "suggestions": [],
-            "reason": "IGDB credentials are not set up — suggestions search the "
-                      "IGDB catalog (see README).",
-        }
+        async def unconfigured():
+            yield _sse({
+                "event": "unconfigured",
+                "reason": "IGDB credentials are not set up — suggestions search "
+                          "the IGDB catalog (see README).",
+            })
+        return StreamingResponse(unconfigured(), media_type="text/event-stream",
+                                 headers=_SSE_HEADERS)
+
     games = db.list_games()
     owned = {llm.norm_title(g["title"]) for g in games}
-    try:
-        suggestions, rounds = llm.suggest_games(_library_digest(games), count=count)
-    except llm.LlmError as exc:
-        raise HTTPException(502, str(exc))
-    # Backstop: the prompt says not to, but never return a game they own.
-    suggestions = [s for s in suggestions if llm.norm_title(s["title"]) not in owned]
-    return {
-        "configured": True,
-        "suggestions": suggestions,
-        "rounds": rounds,
-        "model": llm.MODEL,
-    }
+
+    async def stream():
+        try:
+            async for event in llm.stream_suggestions(_library_digest(games), count=count):
+                if event["event"] == "done":
+                    # Backstop: the prompt says not to, but never return a
+                    # game they own.
+                    event["suggestions"] = [
+                        s for s in event["suggestions"]
+                        if llm.norm_title(s["title"]) not in owned
+                    ]
+                yield _sse(event)
+        except llm.LlmError as exc:
+            yield _sse({"event": "error", "message": str(exc)})
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
 
 
 # ---------------------------------------------------------------- frontend
