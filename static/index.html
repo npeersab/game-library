@@ -31,6 +31,7 @@
       <option value="year_desc">Year (new → old)</option>
       <option value="year_asc">Year (old → new)</option>
     </select>
+    <button id="suggest-btn" class="ghost" title="Ask the AI for game suggestions">✨ Suggest</button>
     <button id="add-btn" class="primary">+ Add game</button>
   </div>
 </div>
@@ -115,6 +116,18 @@
       <button type="submit" class="primary">Save</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="suggest-modal" aria-labelledby="suggest-title">
+  <div class="suggest-panel">
+    <h2 id="suggest-title">✨ Game suggestions</h2>
+    <p id="suggest-status" class="hint hidden"></p>
+    <div id="suggest-list" class="suggest-list" role="list"></div>
+    <div class="modal-actions">
+      <button type="button" id="suggest-close-btn" class="ghost">Close</button>
+      <button type="button" id="suggest-regen-btn" class="primary hidden">↻ Regenerate</button>
+    </div>
+  </div>
 </dialog>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

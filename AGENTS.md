@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Game-library app: FastAPI + SQLite backend, vanilla-JS SPA in `static/` (no build
-step), optional IGDB auto-fill. All commands run from the repo root.
+step), optional IGDB auto-fill, optional LLM-powered suggestions (`llm.py`).
+All commands run from the repo root.
 
 ## Running & restarting
 
@@ -12,8 +13,8 @@ step), optional IGDB auto-fill. All commands run from the repo root.
   second one on port 8000.
 - Backend changes need a restart — no auto-reload unless you pass `--reload`:
   `kill $(lsof -ti:8000)` then relaunch in the background.
-- `.env` is read **at import time** (module-level constants in `igdb.py`), so
-  credential changes also require a restart.
+- `.env` is read **at import time** (module-level constants in `igdb.py` and
+  `llm.py`), so credential/config changes also require a restart.
 - `static/` changes need no build or restart — just refresh the browser.
 
 ## Data & secrets
@@ -38,6 +39,10 @@ step), optional IGDB auto-fill. All commands run from the repo root.
 - Backend validation limits (title ≤300, genre/platform ≤200, year 1950–2100,
   rating 1–10) are mirrored by clamping in `applyIgdb` (`static/app.js`) — keep
   the two in sync.
+- `POST /api/suggestions` is **slow by design** (LLM agent loop, typically
+  1–3 min) — curl/Playwright timeouts must be generous. Returns
+  `configured: false` without IGDB keys; 502 when the LLM is unreachable.
+  Library **notes are never included** in the LLM prompt — keep it that way.
 
 ## IGDB quirks
 
@@ -47,10 +52,23 @@ step), optional IGDB auto-fill. All commands run from the repo root.
 - `401` from IGDB triggers one retry after re-auth; the token cache is
   in-memory, so restarts simply re-authenticate.
 
+## LLM quirks (`llm.py`)
+
+- The default model is a **reasoning model**: small `max_tokens` get fully
+  consumed by reasoning tokens and `content` comes back empty (`finish_reason:
+  "length"`). Keep `_MAX_TOKENS` generous (4000) — don't lower it.
+- Tool calling and multi-round conversations are verified working against the
+  local strata server; the final answer must be strict JSON
+  (`{"suggestions": [...]}`), extracted tolerantly (fences/prose stripped).
+- When echoing assistant turns back into the conversation, include
+  `tool_calls` but **never** `reasoning_content`.
+- The agent loop is capped (`_MAX_ROUNDS`, `_TOTAL_BUDGET`, per-round tool-call
+  limit) — don't remove the caps; an unbounded loop means an unbounded request.
+
 ## Verification — there is no test suite
 
 - No pytest/CI/lint config exists. Verify manually:
   - API via `curl` (interactive docs: http://localhost:8000/docs)
   - UI via the Playwright browser tools against http://localhost:8000
 - Before restarting after Python edits:
-  `.venv/bin/python -m py_compile db.py igdb.py main.py`
+  `.venv/bin/python -m py_compile db.py igdb.py llm.py main.py`

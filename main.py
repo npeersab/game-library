@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 import db
 import igdb
+import llm
 
 BASE_DIR = Path(__file__).resolve().parent
 COVER_DIR = BASE_DIR / "covers"
@@ -165,6 +166,55 @@ def api_cover(image_id: str):
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+# ---------------------------------------------------------------- AI suggestions
+
+def _library_digest(games: list[dict]) -> str:
+    """Compact per-game summary for the LLM prompt. Notes are deliberately
+    excluded — they're the most personal field and shouldn't leave the process."""
+    if not games:
+        return "(the library is empty — suggest broadly appealing, highly-rated games)"
+    lines = []
+    for g in games:
+        parts = [g["title"], g["status"]]
+        if g.get("rating") is not None:
+            parts.append(f"{g['rating']}/10")
+        for key, cap in (("genre", 100), ("platform", 80)):
+            if g.get(key):
+                parts.append(str(g[key])[:cap])
+        if g.get("year"):
+            parts.append(str(g["year"]))
+        lines.append(" | ".join(p for p in parts if p))
+    return "\n".join(lines)
+
+
+@app.post("/api/suggestions")
+def api_suggestions(count: int = Query(6, ge=1, le=12)):
+    """Agentic LLM suggestions: the model explores IGDB with a search tool,
+    then picks games to play next. Slow by design (minutes) — the frontend
+    shows a loading state. Degrades to 502 when the LLM is unreachable."""
+    if not igdb.is_configured():
+        return {
+            "configured": False,
+            "suggestions": [],
+            "reason": "IGDB credentials are not set up — suggestions search the "
+                      "IGDB catalog (see README).",
+        }
+    games = db.list_games()
+    owned = {llm.norm_title(g["title"]) for g in games}
+    try:
+        suggestions, rounds = llm.suggest_games(_library_digest(games), count=count)
+    except llm.LlmError as exc:
+        raise HTTPException(502, str(exc))
+    # Backstop: the prompt says not to, but never return a game they own.
+    suggestions = [s for s in suggestions if llm.norm_title(s["title"]) not in owned]
+    return {
+        "configured": True,
+        "suggestions": suggestions,
+        "rounds": rounds,
+        "model": llm.MODEL,
+    }
 
 
 # ---------------------------------------------------------------- frontend

@@ -347,6 +347,141 @@ $("#igdb-q").addEventListener("keydown", (e) => {
   }
 });
 
+// ---------------------------------------------------------------- LLM suggestions
+
+let suggestCtrl = null;
+const suggestModal = $("#suggest-modal");
+
+function suggestStatus(msg, isError = false) {
+  const el = $("#suggest-status");
+  el.textContent = msg || "";
+  el.classList.toggle("error", isError);
+  el.classList.toggle("hidden", !msg);
+}
+
+async function runSuggestions() {
+  suggestCtrl?.abort(); // stale runs can't overwrite newer results
+  const ctrl = new AbortController();
+  suggestCtrl = ctrl;
+  $("#suggest-list").textContent = "";
+  $("#suggest-regen-btn").classList.add("hidden");
+  suggestStatus(
+    "The AI agent is exploring IGDB and picking favorites — this can take 1–3 minutes…"
+  );
+  try {
+    // The agent loop runs server-side; aborting only stops the wait/render,
+    // not the backend run.
+    const res = await fetch("/api/suggestions", { method: "POST", signal: ctrl.signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(errText(data.detail, "suggestions failed (" + res.status + ")"));
+    if (!data.configured) {
+      suggestStatus(data.reason || "Suggestions aren't set up yet (see README).");
+      return;
+    }
+    renderSuggestions(data.suggestions, data);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    suggestStatus("Could not get suggestions: " + err.message, true);
+    $("#suggest-regen-btn").classList.remove("hidden");
+  }
+}
+
+function suggestionCard(s) {
+  const card = document.createElement("div");
+  card.className = "suggest-card";
+  card.setAttribute("role", "listitem");
+
+  if (s.cover_image_id) {
+    const img = document.createElement("img");
+    img.className = "suggest-cover";
+    img.src = "/api/cover/" + encodeURIComponent(s.cover_image_id);
+    img.alt = "";
+    img.loading = "lazy";
+    img.onerror = () => img.replaceWith(placeholderEl(s));
+    card.appendChild(img);
+  } else {
+    card.appendChild(placeholderEl(s));
+  }
+
+  const body = document.createElement("div");
+  body.className = "suggest-body";
+  const title = document.createElement("strong");
+  title.textContent = s.title;
+  body.appendChild(title);
+
+  const metaParts = [s.year, s.genre].filter(Boolean);
+  if (metaParts.length > 0) {
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = metaParts.join(" · ");
+    body.appendChild(meta);
+  }
+  if (s.reason) {
+    const reason = document.createElement("p");
+    reason.className = "reason";
+    reason.textContent = s.reason;
+    body.appendChild(reason);
+  }
+  const add = document.createElement("button");
+  add.className = "primary";
+  add.textContent = "+ Add to library";
+  add.addEventListener("click", () => addSuggestion(s));
+  body.appendChild(add);
+
+  card.appendChild(body);
+  return card;
+}
+
+function renderSuggestions(suggestions, data) {
+  const list = $("#suggest-list");
+  list.textContent = "";
+  if (!Array.isArray(suggestions) || suggestions.length === 0) {
+    suggestStatus("The agent came back with no usable suggestions — try regenerating.");
+    $("#suggest-regen-btn").classList.remove("hidden");
+    return;
+  }
+  const roundNote =
+    data.rounds != null
+      ? ` after ${data.rounds} search round${data.rounds === 1 ? "" : "s"}`
+      : "";
+  suggestStatus(
+    `${suggestions.length} suggestion${suggestions.length === 1 ? "" : "s"}${roundNote} — ` +
+      `powered by ${data.model || "the local LLM"}.`
+  );
+  for (const s of suggestions) list.appendChild(suggestionCard(s));
+  $("#suggest-regen-btn").classList.remove("hidden");
+}
+
+function addSuggestion(s) {
+  suggestModal.close();
+  openModal(null);
+  // Reuse the IGDB auto-fill flow: prefill fields + link cover/id.
+  applyIgdb({
+    title: s.title,
+    year: s.year,
+    genre: s.genre,
+    platform: s.platform,
+    igdb_id: s.igdb_id,
+    cover_image_id: s.cover_image_id,
+  });
+}
+
+$("#suggest-btn").addEventListener("click", () => {
+  suggestModal.showModal();
+  runSuggestions();
+});
+$("#suggest-regen-btn").addEventListener("click", runSuggestions);
+$("#suggest-close-btn").addEventListener("click", () => {
+  suggestCtrl?.abort();
+  suggestModal.close();
+});
+suggestModal.addEventListener("click", (e) => {
+  if (e.target === suggestModal) {
+    suggestCtrl?.abort(); // click on backdrop
+    suggestModal.close();
+  }
+});
+
 // ---------------------------------------------------------------- delete + toast
 
 async function removeGame(game) {
