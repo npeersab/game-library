@@ -52,6 +52,24 @@ python3 -m venv .venv
 Then open **http://localhost:8000** — interactive API docs live at
 [/docs](http://localhost:8000/docs).
 
+## Access from other devices (Tailscale)
+
+The quick start above listens on `localhost` only. To reach the app from your
+other devices over a [Tailscale](https://tailscale.com) network, bind the
+Tailscale interface instead of loopback:
+
+```bash
+.venv/bin/uvicorn main:app --port 8000 --host "$(tailscale ip -4)"
+```
+
+Then from any device on the tailnet: `http://<your-tailscale-ip>:8000`, or the
+machine's MagicDNS name (`http://<hostname>.<your-tailnet>.ts.net:8000`).
+The tailnet hop is encrypted by WireGuard, but the app itself has **no
+authentication** — anyone on your tailnet gets full access. Don't expose
+port 8000 beyond the tailnet (avoid `--host 0.0.0.0`); if you need public
+access, put an auth proxy in front and reconsider what belongs in the
+library first.
+
 ## Optional: IGDB auto-fill & covers
 
 The app is fully usable without IGDB. To enable auto-fill and cover art:
@@ -80,7 +98,9 @@ real IGDB catalog with a search tool — refining its queries based on what it
 finds — then picks games you *haven't* played that fit your library. Every
 suggestion is a real game with real cover art and a reason tied to what you
 own. It's slow by design (typically 1–3 minutes: several search-and-reason
-rounds), and the panel tells you what's happening while it runs.
+rounds), so the panel streams **live progress** as it works — each IGDB query
+the agent invents, how many matches came back, and what phase it's in — with
+a **Stop** button that cancels the run for real (closing the panel does too).
 
 It works out of the box against a local OpenAI-compatible server (default
 `http://localhost:8182/v1`, model `qwen4-35b-a3b-ud-q4_k_xl`). To point it at
@@ -113,7 +133,7 @@ Any OpenAI-compatible endpoint works (OpenAI, Gemini, OpenRouter, vLLM, …).
 | DELETE | `/api/games/{id}` | Delete a game |
 | GET | `/api/search?q=` | IGDB search (`configured: false` without a key) |
 | GET | `/api/cover/{image_id}` | Cached cover-image proxy |
-| POST | `/api/suggestions?count=` | Agentic LLM suggestions (slow by design; `configured: false` without IGDB) |
+| POST | `/api/suggestions?count=` | Agentic LLM suggestions, streamed as Server-Sent Events (slow by design; `unconfigured` event without IGDB) |
 
 ## Project structure
 

@@ -6,11 +6,16 @@ All commands run from the repo root.
 
 ## Running & restarting
 
-- Server: `.venv/bin/uvicorn main:app --port 8000` — always use `.venv` (Python
-  3.14; system python has none of the deps).
+- Server: `.venv/bin/uvicorn main:app --port 8000 --host "$(tailscale ip -4)"`
+  — always use `.venv` (Python 3.14; system python has none of the deps).
+  The `--host` binds the **tailnet interface only**: reachable from tailnet
+  devices at `http://<tailnet-ip>:8000` / the MagicDNS name, **not** from
+  localhost or the LAN. If Tailscale is down, `tailscale ip -4` fails and the
+  server won't bind — fall back to `--host 127.0.0.1` for local-only work.
 - An instance is usually already running in the background. Check first
-  (`curl -s localhost:8000/api/games` or `pgrep -af uvicorn`); never start a
-  second one on port 8000.
+  (`curl -s "http://$(tailscale ip -4):8000/api/games"` or `pgrep -af uvicorn`);
+  never start a second one on port 8000. `curl localhost:8000` failing is
+  expected — nothing binds loopback anymore.
 - Backend changes need a restart — no auto-reload unless you pass `--reload`:
   `kill $(lsof -ti:8000)` then relaunch in the background.
 - `.env` is read **at import time** (module-level constants in `igdb.py` and
@@ -40,10 +45,20 @@ All commands run from the repo root.
   rating 1–10) are mirrored by clamping in `applyIgdb` (`static/app.js`) — keep
   the two in sync.
 - `POST /api/suggestions` is **slow by design** (LLM agent loop, typically
-  1–3 min) — curl/Playwright timeouts must be generous. Returns
-  `configured: false` without IGDB keys; 502 when the LLM is unreachable or
-  its output is unusable. Library **notes are never included** in the LLM
-  prompt — keep it that way.
+  1–3 min) and streams **Server-Sent Events** (`text/event-stream`), one
+  `data: {json}` line per event: `start`, `phase` (exploring/picking/
+  repairing/budget/enriching), `search` + `search_result` (per IGDB query,
+  with match count and top titles), `done` (final suggestions), plus
+  `unconfigured` (no IGDB keys) and `error` (LLM unreachable / unusable
+  output) — there are no more HTTP 502s from this endpoint; failures are
+  `error` events. `llm.stream_suggestions` is an async generator: client
+  disconnect cancels the agent run mid-call, so **never swallow
+  `asyncio.CancelledError`** around it (it's a `BaseException`, and the
+  endpoint only catches `LlmError`). Library **notes are never included** in
+  the LLM prompt — keep it that way.
+- The suggestions frontend reads the SSE stream with `fetch` +
+  `ReadableStream` — deliberately **not** `EventSource` (GET-only, and its
+  auto-reconnect would silently re-run the agent). Keep it that way.
 
 ## IGDB quirks
 
@@ -72,7 +87,8 @@ All commands run from the repo root.
 ## Verification — there is no test suite
 
 - No pytest/CI/lint config exists. Verify manually:
-  - API via `curl` (interactive docs: http://localhost:8000/docs)
-  - UI via the Playwright browser tools against http://localhost:8000
+  - API via `curl` (interactive docs: `http://<tailnet-ip>:8000/docs`)
+  - UI via the Playwright browser tools against `http://<tailnet-ip>:8000`
+    (or `http://localhost:8000` if running with `--host 127.0.0.1`)
 - Before restarting after Python edits:
   `.venv/bin/python -m py_compile db.py igdb.py llm.py main.py`
