@@ -41,8 +41,9 @@ All commands run from the repo root.
   the two in sync.
 - `POST /api/suggestions` is **slow by design** (LLM agent loop, typically
   1–3 min) — curl/Playwright timeouts must be generous. Returns
-  `configured: false` without IGDB keys; 502 when the LLM is unreachable.
-  Library **notes are never included** in the LLM prompt — keep it that way.
+  `configured: false` without IGDB keys; 502 when the LLM is unreachable or
+  its output is unusable. Library **notes are never included** in the LLM
+  prompt — keep it that way.
 
 ## IGDB quirks
 
@@ -62,6 +63,9 @@ All commands run from the repo root.
   (`{"suggestions": [...]}`), extracted tolerantly (fences/prose stripped).
 - When echoing assistant turns back into the conversation, include
   `tool_calls` but **never** `reasoning_content`.
+- Echo back **exactly** the `tool_calls` you answered (id-filtered, capped at
+  `_MAX_TOOL_CALLS_PER_ROUND`) — echoing more orphans `tool_call_id`s and
+  strict servers reject the next round with a 400.
 - The agent loop is capped (`_MAX_ROUNDS`, `_TOTAL_BUDGET`, per-round tool-call
   limit) — don't remove the caps; an unbounded loop means an unbounded request.
 

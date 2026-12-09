@@ -193,7 +193,8 @@ def _library_digest(games: list[dict]) -> str:
 def api_suggestions(count: int = Query(6, ge=1, le=12)):
     """Agentic LLM suggestions: the model explores IGDB with a search tool,
     then picks games to play next. Slow by design (minutes) — the frontend
-    shows a loading state. Degrades to 502 when the LLM is unreachable."""
+    shows a loading state. Degrades to 502 when the LLM is unreachable or
+    returns unusable output."""
     if not igdb.is_configured():
         return {
             "configured": False,

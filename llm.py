@@ -20,6 +20,7 @@ OpenAI-compatible API):
 import json
 import os
 import re
+import sys
 import time
 
 import httpx
@@ -34,7 +35,8 @@ MODEL = os.getenv("LLM_MODEL", "qwen4-35b-a3b-ud-q4_k_xl").strip()
 API_KEY = os.getenv("LLM_API_KEY", "").strip()
 
 _TIMEOUT = 120        # seconds per LLM call (reasoning models are slow)
-_TOTAL_BUDGET = 300   # seconds for the whole agent loop
+_TOTAL_BUDGET = 300   # soft deadline: checked between rounds only, so a round
+                      # that already started still runs to completion
 _MAX_ROUNDS = 8       # tool-call rounds before a forced final answer
 _MAX_TOKENS = 4000    # do NOT lower: reasoning tokens eat small budgets whole
 _MAX_TOOL_CALLS_PER_ROUND = 4
@@ -96,9 +98,16 @@ def _chat(messages: list, with_tools: bool = False) -> dict:
             json=payload,
             timeout=_TIMEOUT,
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        # Keep the configured URL out of the client-facing error (it could
+        # embed credentials); the server console still records it.
+        print(
+            f"[llm] request to {BASE_URL} failed: {exc.__class__.__name__}",
+            file=sys.stderr,
+        )
         raise LlmError(
-            f"could not reach the LLM at {BASE_URL} ({exc.__class__.__name__})"
+            "could not reach the LLM server — check LLM_BASE_URL in .env "
+            "and that the server is running"
         ) from exc
     if resp.status_code != 200:
         raise LlmError(f"LLM request failed (HTTP {resp.status_code})")
@@ -121,33 +130,38 @@ def _extract_json(text):
         return json.loads(text)
     except ValueError:
         pass
+    # Scan each top-level brace group (respecting strings/escapes) until one
+    # parses — tolerates stray braces like {x} before the real object.
     start = text.find("{")
-    if start == -1:
-        return None
-    # scan to the matching close brace, respecting strings/escapes
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
+    while start != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        end = -1
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
             elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start : i + 1])
-                except ValueError:
-                    return None
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end == -1:
+            return None  # unbalanced braces — nothing more to try
+        try:
+            return json.loads(text[start : end + 1])
+        except ValueError:
+            start = text.find("{", end + 1)
     return None
 
 
@@ -193,6 +207,45 @@ _SYSTEM_TEMPLATE = (
 )
 
 
+_REPAIR_ASK = (
+    "Your reply was not valid JSON. Reply with ONLY the JSON object: "
+    '{"suggestions": [{"title": "...", "reason": "..."}]}'
+)
+
+_BUDGET_ASK = (
+    "You've used your search budget. Based on the search results so far, "
+    'reply with ONLY the JSON object: {"suggestions": [{"title": "...", '
+    '"reason": "..."}]}'
+)
+
+_NO_ID_ASK = (
+    "Those tool calls were missing ids and could not be run. Stop searching "
+    'and reply with ONLY the JSON object: {"suggestions": [{"title": "...", '
+    '"reason": "..."}]}'
+)
+
+
+def _parse_or_repair(messages: list, msg: dict) -> list[dict]:
+    """Parse the model's latest message as suggestions; on failure, append it
+    plus one repair ask and retry (no tools). Raises LlmError if still bad."""
+    suggestions = _parse_suggestions(msg.get("content"))
+    if suggestions is not None:
+        return suggestions
+    messages.append({"role": "assistant", "content": msg.get("content") or ""})
+    messages.append({"role": "user", "content": _REPAIR_ASK})
+    retry = _chat(messages)
+    suggestions = _parse_suggestions(retry.get("content"))
+    if suggestions is None:
+        raise LlmError("the LLM did not return valid suggestions")
+    return suggestions
+
+
+def _final_exchange(messages: list, ask: str) -> list[dict]:
+    """Push a user turn asking for the final answer, then parse/repair it."""
+    messages.append({"role": "user", "content": ask})
+    return _parse_or_repair(messages, _chat(messages))
+
+
 def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
     """Run the agent loop. Returns (enriched suggestions, tool rounds used).
 
@@ -216,32 +269,28 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
 
         if not tool_calls:
             # Final answer (no tool calls) — expect strict JSON.
-            suggestions = _parse_suggestions(msg.get("content"))
-            if suggestions is None:
-                # One repair attempt, without tools this time.
-                messages.append({"role": "assistant", "content": msg.get("content") or ""})
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "Your reply was not valid JSON. Reply with ONLY the "
-                        'JSON object: {"suggestions": [{"title": "...", '
-                        '"reason": "..."}]}'
-                    ),
-                })
-                msg = _chat(messages)
-                suggestions = _parse_suggestions(msg.get("content"))
-            if suggestions is None:
-                raise LlmError("the LLM did not return valid suggestions")
-            return _enrich(suggestions[:count], candidates), rounds
+            return _enrich(_parse_or_repair(messages, msg)[:count], candidates), rounds
+
+        # Only answer calls we can actually respond to: echoing more tool_calls
+        # than we answer would orphan tool_call_ids, which strict
+        # OpenAI-compatible servers reject (HTTP 400) on the next round.
+        # Calls without an id can't be answered at all, so drop those too.
+        calls = [tc for tc in tool_calls if (tc.get("id") or "").strip()][
+            :_MAX_TOOL_CALLS_PER_ROUND
+        ]
+        if not calls:
+            # Model wants tools but none are answerable — steer straight to
+            # the final answer instead of looping on the same misbehavior.
+            return _enrich(_final_exchange(messages, _NO_ID_ASK)[:count], candidates), rounds
 
         rounds += 1
         # Echo the assistant turn (tool_calls only — never reasoning_content).
         messages.append({
             "role": "assistant",
             "content": msg.get("content") or None,
-            "tool_calls": tool_calls,
+            "tool_calls": calls,
         })
-        for tc in tool_calls[:_MAX_TOOL_CALLS_PER_ROUND]:
+        for tc in calls:
             fn = tc.get("function") or {}
             if fn.get("name") != "igdb_search":
                 result = json.dumps({"error": "unknown tool"})
@@ -250,28 +299,18 @@ def suggest_games(library_text: str, count: int = 6) -> tuple[list[dict], int]:
                     args = json.loads(fn.get("arguments") or "{}")
                 except ValueError:
                     args = {}
+                if not isinstance(args, dict):
+                    args = {}  # valid JSON but not an object (e.g. "null", "[]")
                 result = _run_igdb_search(str(args.get("query", "")), candidates)
                 time.sleep(0.3)  # IGDB rate-limit courtesy (4 req/s)
             messages.append({
                 "role": "tool",
-                "tool_call_id": tc.get("id") or "",
+                "tool_call_id": tc["id"],
                 "content": result,
             })
 
     # Round cap or time budget hit — force a final answer without tools.
-    messages.append({
-        "role": "user",
-        "content": (
-            "You've used your search budget. Based on the search results so "
-            'far, reply with ONLY the JSON object: {"suggestions": '
-            '[{"title": "...", "reason": "..."}]}'
-        ),
-    })
-    msg = _chat(messages)
-    suggestions = _parse_suggestions(msg.get("content"))
-    if suggestions is None:
-        raise LlmError("the LLM did not return valid suggestions")
-    return _enrich(suggestions[:count], candidates), rounds
+    return _enrich(_final_exchange(messages, _BUDGET_ASK)[:count], candidates), rounds
 
 
 def _parse_suggestions(content):
@@ -304,6 +343,7 @@ def _enrich(suggestions: list[dict], candidates: dict) -> list[dict]:
     for s in suggestions:
         meta = candidates.get(norm_title(s["title"]))
         if meta is None and igdb.is_configured():
+            time.sleep(0.3)  # IGDB rate-limit courtesy, same as the agent loop
             try:
                 found = igdb.search_games(s["title"], limit=1)
                 meta = found[0] if found else None

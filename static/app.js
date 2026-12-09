@@ -373,6 +373,7 @@ async function runSuggestions() {
     // not the backend run.
     const res = await fetch("/api/suggestions", { method: "POST", signal: ctrl.signal });
     const data = await res.json().catch(() => ({}));
+    if (suggestCtrl !== ctrl) return; // a newer run replaced this one
     if (!res.ok) throw new Error(errText(data.detail, "suggestions failed (" + res.status + ")"));
     if (!data.configured) {
       suggestStatus(data.reason || "Suggestions aren't set up yet (see README).");
@@ -481,6 +482,9 @@ suggestModal.addEventListener("click", (e) => {
     suggestModal.close();
   }
 });
+// Escape and programmatic close also fire "close" — aborting there covers
+// every exit path (double aborts are harmless).
+suggestModal.addEventListener("close", () => suggestCtrl?.abort());
 
 // ---------------------------------------------------------------- delete + toast
 

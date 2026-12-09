@@ -80,7 +80,7 @@ real IGDB catalog with a search tool — refining its queries based on what it
 finds — then picks games you *haven't* played that fit your library. Every
 suggestion is a real game with real cover art and a reason tied to what you
 own. It's slow by design (typically 1–3 minutes: several search-and-reason
-rounds), and the panel shows progress while it runs.
+rounds), and the panel tells you what's happening while it runs.
 
 It works out of the box against a local OpenAI-compatible server (default
 `http://localhost:8182/v1`, model `qwen4-35b-a3b-ud-q4_k_xl`). To point it at
