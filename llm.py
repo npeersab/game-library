@@ -7,10 +7,11 @@ server on port 8182. Config via .env (read at import time, like igdb.py):
   LLM_MODEL      (default qwen4-35b-a3b-ud-q4_k_xl)
   LLM_API_KEY    (optional; sent as Bearer when set)
 
-The agent loop gives the model an `igdb_search` tool and lets it explore the
-real IGDB catalog before committing to suggestions, so every pick is a real
-game. Verified quirks of the local model (a reasoning model behind an
-OpenAI-compatible API):
+The agent loop gives the model two IGDB tools — `igdb_search` (matches game
+titles only) and `igdb_browse` (filters by genre / rating / release year) —
+and lets it explore the real IGDB catalog before committing to suggestions,
+so every pick is a real game. Verified quirks of the local model (a reasoning
+model behind an OpenAI-compatible API):
   - small max_tokens get fully consumed by reasoning tokens → empty content,
     so per-call budgets are generous (_MAX_TOKENS)
   - tool_calls and multi-round conversations work; the final answer is plain
@@ -54,10 +55,15 @@ TOOLS = [
         "function": {
             "name": "igdb_search",
             "description": (
-                "Search the IGDB game database for real games. Returns up to 8 "
-                "matches with title, year, genres, platforms, and a summary "
-                "snippet. Use varied queries and refine them based on what the "
-                "results actually contain."
+                "Search the IGDB game database BY TITLE. IMPORTANT: the query "
+                "matches game names only — it does NOT search descriptions or "
+                "summaries, so a descriptive sentence like 'challenging "
+                "metroidvania like Hollow Knight' always returns zero "
+                "matches. Use short title-like keywords instead (a game or "
+                "franchise name, or 1-2 words that appear in game titles). "
+                "To explore by genre, era, or quality, use igdb_browse "
+                "instead. Returns up to 8 matches with title, year, genres, "
+                "platforms, rating, and a summary snippet."
             ),
             "parameters": {
                 "type": "object",
@@ -65,15 +71,65 @@ TOOLS = [
                     "query": {
                         "type": "string",
                         "description": (
-                            "Search query, e.g. 'challenging metroidvania like "
-                            "Hollow Knight'"
+                            "Title keywords only, e.g. 'Hollow Knight' or "
+                            "'metal gear' — never a descriptive sentence"
                         ),
                     },
                 },
                 "required": ["query"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "igdb_browse",
+            "description": (
+                "Browse the IGDB catalog with filters instead of a title "
+                "search — the right tool for finding games by genre, era, or "
+                "quality. Filter by genre name, minimum rating (0-100), and "
+                "release-year range; results are sorted by rating or release "
+                "date and always have at least 10 ratings. If the genre name "
+                "is wrong or ambiguous, the error lists the valid genre "
+                "names — retry with one of those."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "genre": {
+                        "type": "string",
+                        "description": (
+                            "Genre name, e.g. 'Adventure', 'Role-playing "
+                            "(RPG)', 'Strategy', 'Puzzle', 'Simulator', "
+                            "'Platform', 'Shooter', 'Racing', 'Sport', "
+                            "'Fighting', 'Indie', 'Visual Novel'"
+                        ),
+                    },
+                    "min_rating": {
+                        "type": "number",
+                        "description": "Minimum rating 0-100 (e.g. 80 = highly rated)",
+                    },
+                    "year_from": {
+                        "type": "integer",
+                        "description": "Earliest release year, inclusive",
+                    },
+                    "year_to": {
+                        "type": "integer",
+                        "description": "Latest release year, inclusive",
+                    },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["rating", "release_date"],
+                        "description": "Sort order; defaults to 'rating'",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max results, 1-20 (default 10)",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -192,6 +248,78 @@ def _igdb_search_sync(query: str, candidates: dict) -> tuple[str, list[dict], st
             "year": g["year"],
             "genres": g["genre"],
             "platforms": (g["platform"] or "")[:120],
+            "rating": g.get("rating"),
+            "summary": (g["summary"] or "")[:280],
+        })
+    return json.dumps(compact), compact, None
+
+
+def _browse_label(args: dict) -> str:
+    """Human-readable label for a browse call, used in progress events (the
+    frontend keys feed lines on round+query, so both the search and
+    search_result events for one call must use the same label)."""
+    parts = []
+    genre = str(args.get("genre") or "").strip()[:60]
+    if genre:
+        parts.append(f"genre={genre}")
+    if args.get("min_rating") is not None:
+        parts.append(f"rating>={args['min_rating']}")
+    year_from, year_to = args.get("year_from"), args.get("year_to")
+    if year_from is not None or year_to is not None:
+        parts.append(f"years {year_from or '?'}-{year_to or '?'}")
+    parts.append(f"sort={args.get('sort') or 'rating'}")
+    return "browse: " + ", ".join(parts)
+
+
+def _igdb_browse_sync(args: dict, candidates: dict) -> tuple[str, list[dict], str | None]:
+    """Execute one igdb_browse tool call (runs in a worker thread). Clamps
+    params to sane ranges, records candidates for enrichment; same return
+    shape as _igdb_search_sync. A bad genre name comes back as an error
+    string listing valid genres so the model can retry."""
+    genre = str(args.get("genre") or "").strip()[:60] or None
+
+    def _number(key, lo, hi):
+        try:
+            val = float(args.get(key))
+        except (TypeError, ValueError):
+            return None
+        return max(lo, min(hi, val))
+
+    def _year(key):
+        try:
+            year = int(args.get(key))
+        except (TypeError, ValueError):
+            return None
+        return max(1950, min(2100, year))
+
+    min_rating = _number("min_rating", 0, 100)
+    year_from = _year("year_from")
+    year_to = _year("year_to")
+    sort = str(args.get("sort") or "rating").strip()
+    if sort not in ("rating", "release_date"):
+        sort = "rating"
+    limit = int(_number("limit", 1, 20) or 10)
+
+    try:
+        games = igdb.browse_games(
+            genre=genre,
+            min_rating=min_rating,
+            year_from=year_from,
+            year_to=year_to,
+            sort=sort,
+            limit=limit,
+        )
+    except (ValueError, igdb.IgdbError, igdb.NotConfigured) as exc:
+        return json.dumps({"error": str(exc)}), [], str(exc)
+    compact = []
+    for g in games:
+        candidates.setdefault(norm_title(g["title"] or ""), g)
+        compact.append({
+            "title": g["title"],
+            "year": g["year"],
+            "genres": g["genre"],
+            "platforms": (g["platform"] or "")[:120],
+            "rating": g.get("rating"),
             "summary": (g["summary"] or "")[:280],
         })
     return json.dumps(compact), compact, None
@@ -204,12 +332,15 @@ _SYSTEM_TEMPLATE = (
     "{library}\n\n"
     "Task: suggest {count} games the user has NOT played that fit their "
     "tastes.\n"
-    "Use the igdb_search tool to explore the real catalog — try several "
-    "angles (games similar to their favorites, a twist on genres they liked, "
+    "Explore the real catalog with the tools: igdb_search matches game "
+    "TITLES only (short title keywords, never descriptive sentences); "
+    "igdb_browse filters by genre, rating, and release year — use it to "
+    "explore genres and eras from the user's library. Try several angles "
+    "(games similar to their favorites, a twist on genres they liked, "
     "acclaimed games from eras or platforms they enjoy, something new but "
     "related). Refine your queries based on what results actually contain. "
-    "Never suggest a game already in the library, and only suggest real games "
-    "you found via igdb_search.\n"
+    "Never suggest a game already in the library, and only suggest real "
+    "games you found via the tools.\n"
     "When you have your picks, STOP searching and reply with ONLY this JSON:\n"
     '{{"suggestions": [{{"title": "<exact title from the search results>", '
     '"reason": "<1-2 sentences tying the pick to their library>"}}]}}'
@@ -328,7 +459,8 @@ async def stream_suggestions(library_text: str, count: int = 6):
         })
         for tc in calls:
             fn = tc.get("function") or {}
-            if fn.get("name") != "igdb_search":
+            fname = fn.get("name")
+            if fname not in ("igdb_search", "igdb_browse"):
                 result = json.dumps({"error": "unknown tool"})
             else:
                 try:
@@ -337,11 +469,19 @@ async def stream_suggestions(library_text: str, count: int = 6):
                     args = {}
                 if not isinstance(args, dict):
                     args = {}  # valid JSON but not an object (e.g. "null", "[]")
-                query = str(args.get("query", ""))
+                if fname == "igdb_search":
+                    query = str(args.get("query", ""))
+                else:
+                    query = _browse_label(args)
                 yield {"event": "search", "round": rounds, "query": query}
-                result, compact, err = await asyncio.to_thread(
-                    _igdb_search_sync, query, candidates
-                )
+                if fname == "igdb_search":
+                    result, compact, err = await asyncio.to_thread(
+                        _igdb_search_sync, query, candidates
+                    )
+                else:
+                    result, compact, err = await asyncio.to_thread(
+                        _igdb_browse_sync, args, candidates
+                    )
                 yield {
                     "event": "search_result",
                     "round": rounds,
